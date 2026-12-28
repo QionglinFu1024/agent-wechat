@@ -1,6 +1,6 @@
 import { Command } from "cmdk";
 import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { NativeContact, NativeContactRequest, NativeContactSearch, OfficialAccountSearchResult } from "@agent-wechat/shared";
+import { isClawBotChat, type NativeContact, type NativeContactRequest, type NativeContactSearch, type OfficialAccountSearchResult } from "@agent-wechat/shared";
 import { webAddress } from "../article-markdown.ts";
 import type { Connection } from "../connection.ts";
 import { requestLabel, type RequestSelection } from "../contact-requests.tsx";
@@ -16,6 +16,7 @@ import { OmniLocalSections } from "./omni-local-sections.tsx";
 import {
   ALL_SCOPE_SECTION_CAP,
   classifyWechatLookupTargets,
+  LOCAL_SCOPE_MIN_HUB_VERSION,
   LOCAL_SECTION_ORDER,
   normalizeOmniScope,
   type OmniWechatCache,
@@ -58,6 +59,27 @@ function scopeLabel(scope: OmniScope): string {
 }
 
 const scopeScrollStep = (viewportWidth: number) => Math.max(120, viewportWidth * 0.75);
+const SCOPE_SCROLL_MARGIN = 16;
+
+function scrollActiveScopeIntoView(scopesBar: HTMLElement) {
+  const active = scopesBar.querySelector<HTMLElement>('.omni-scope-pill[aria-pressed="true"]');
+  if (!active) return;
+  const viewport = scopesBar.querySelector<HTMLElement>(".ui-horizontal-scroller-viewport");
+  if (viewport?.contains(active) && viewport.scrollWidth > viewport.clientWidth) {
+    const viewportRect = viewport.getBoundingClientRect();
+    const activeRect = active.getBoundingClientRect();
+    if (activeRect.left < viewportRect.left + SCOPE_SCROLL_MARGIN) {
+      viewport.scrollLeft = Math.max(0, viewport.scrollLeft - (viewportRect.left + SCOPE_SCROLL_MARGIN - activeRect.left));
+    } else if (activeRect.right > viewportRect.right - SCOPE_SCROLL_MARGIN) {
+      viewport.scrollLeft = Math.min(
+        viewport.scrollWidth - viewport.clientWidth,
+        viewport.scrollLeft + (activeRect.right - (viewportRect.right - SCOPE_SCROLL_MARGIN)),
+      );
+    }
+    return;
+  }
+  active.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+}
 
 function requestKind(request: NativeContactRequest): "contacts" | "otherPeople" {
   return request.isContact ? "contacts" : "otherPeople";
@@ -74,6 +96,7 @@ export function OmniSearchDialog({
   account,
   here,
   initialScope,
+  connected = true,
   requests,
   contacts = [],
   suspended,
@@ -89,6 +112,7 @@ export function OmniSearchDialog({
   account: string;
   here: { server: string; account: string };
   initialScope: string;
+  connected?: boolean;
   requests: NativeContactRequest[];
   contacts?: NativeContact[];
   suspended: boolean;
@@ -108,26 +132,30 @@ export function OmniSearchDialog({
   const requestLimits = requestLimitsState.key === requestLimitsKey ? requestLimitsState : { key: requestLimitsKey, contacts: 15, otherPeople: 15 };
   const pendingPersonRefreshQueryRef = useRef<string | null>(null);
   const cardOpenedForQueryRef = useRef<string | null>(null);
-  const scopesBarRef = useRef<HTMLDivElement | null>(null);
+  const [scopesBarEl, setScopesBarEl] = useState<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const trimmed = query.trim();
   const queryKey = `${account}\0${scope}\0${trimmed}`;
   const lookupKey = `${account}\0${trimmed}`;
 
-  const local = useOmniLocalSearch({ connection, account, query, scope, composing });
-  const wechat = useOmniWechatLookup({ connection, account, query, cache: wechatCache });
+  const local = useOmniLocalSearch({ connection, account, query, scope, composing, connected });
+  const wechat = useOmniWechatLookup({ connection, account, query, cache: wechatCache, connected });
   const { invalidateTarget, refreshFound } = wechat;
   const personEntry = wechat.entries.person;
   const foundPerson = personEntry.status === "found" && personEntry.payload.target === "person" ? personEntry.payload.result : null;
   const wechatTargets = useMemo(() => (composing ? [] : classifyWechatLookupTargets(query, scope)), [composing, query, scope]);
   const personTargetVisible = wechatTargets.includes("person");
 
-  // Keep the active scope pill scrolled into view (for example when Contacts `+` opens on `Other people`).
+  // Keep the active scope pill scrolled into view once the dialog portal mounts
+  // (for example on phone widths or when opening Favorites / Official accounts / Other people).
   useEffect(() => {
-    const active = scopesBarRef.current?.querySelector<HTMLElement>('.omni-scope-pill[aria-pressed="true"]');
-    active?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-  }, [scope]);
+    if (!scopesBarEl) return;
+    scrollActiveScopeIntoView(scopesBarEl);
+    if (typeof requestAnimationFrame !== "function") return;
+    const frame = requestAnimationFrame(() => scrollActiveScopeIntoView(scopesBarEl));
+    return () => cancelAnimationFrame(frame);
+  }, [scope, scopesBarEl]);
 
   const filteredRequests = useMemo(() => {
     const folded = trimmed.toLowerCase();
@@ -222,7 +250,8 @@ export function OmniSearchDialog({
       review({ request: hit.request });
       return;
     }
-    if (hit.kind === "otherPeople") {
+    // A ClawBot is no friend, but has a chat to open and no contact card.
+    if (hit.kind === "otherPeople" && !isClawBotChat(hit.id)) {
       openContactDetails(hit);
       return;
     }
@@ -371,10 +400,20 @@ export function OmniSearchDialog({
   };
 
   const hasAnyError = Object.values(local.pages).some((page) => Boolean(page?.error));
+  const scopeUnsupported =
+    scope !== "all" && Boolean(LOCAL_SCOPE_MIN_HUB_VERSION[scope]) && SECTION_SOURCES[scope].some((source) => Boolean(local.pages[source]?.unsupported));
   const needsQueryForScope = !trimmed && (scope === "messages" || scope === "favorites" || scope === "moments" || scope === "otherPeople");
   const showLocalEmptyAboveWechat =
-    visibleSections.length === 0 && !merged.length && !local.anyLoading && !local.pending && !hasAnyError && !needsQueryForScope && wechatTargets.length > 0;
-  const showFullEmpty = visibleSections.length === 0 && !merged.length && !local.anyLoading && !local.pending && !hasAnyError && wechatTargets.length === 0;
+    visibleSections.length === 0 &&
+    !merged.length &&
+    !local.anyLoading &&
+    !local.pending &&
+    !hasAnyError &&
+    !scopeUnsupported &&
+    !needsQueryForScope &&
+    wechatTargets.length > 0;
+  const showFullEmpty =
+    visibleSections.length === 0 && !merged.length && !local.anyLoading && !local.pending && !hasAnyError && !scopeUnsupported && wechatTargets.length === 0;
 
   return (
     <Command.Dialog
@@ -426,7 +465,7 @@ export function OmniSearchDialog({
         </button>
       </div>
 
-      <div ref={scopesBarRef} className="omni-scopes-bar" role="toolbar" aria-label={t("omniSearch.filterScope")} onKeyDown={stopButtonCommandKey}>
+      <div ref={setScopesBarEl} className="omni-scopes-bar" role="toolbar" aria-label={t("omniSearch.filterScope")} onKeyDown={stopButtonCommandKey}>
         <button type="button" className="omni-scope-pill" aria-pressed={scope === "all"} onClick={() => setScope("all")}>
           {scopeLabel("all")}
         </button>

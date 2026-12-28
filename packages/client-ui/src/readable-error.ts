@@ -7,6 +7,15 @@ import { OfficialAccountActionError } from "./official-accounts/official-account
 import { partialQuoteErrorMessages } from "./selection-quote.ts";
 import { StickerJobError } from "./sticker-jobs.ts";
 
+/**
+ * True when a collection or feature route returned HTTP 404 without a daemon JSON error code
+ * (`request_failed`), indicating an older agent-wechat hub that does not implement the route.
+ * Only call this for collection or feature routes — never treat a per-item 404 as an older hub.
+ */
+export function isUnsupportedHubRoute(error: unknown): boolean {
+  return error instanceof NativeApiError && error.status === 404 && error.code === "request_failed";
+}
+
 export function readableError(error: unknown): string {
   if (error instanceof StickerJobError) return error.message;
   if (error instanceof ContactCardSendError) return error.message;
@@ -38,6 +47,7 @@ export function readableError(error: unknown): string {
           invalid_contact_card_request: t("session.contactCardInvalid"),
           invalid_forward_request: t("session.forwardInvalid"),
           forward_source_thread_mismatch: t("session.forwardSourceMismatch"),
+          clawbot_send_unsupported: t("session.clawBotSendUnsupported"),
           unsupported_forward_message_type: t("session.forwardUnsupportedType"),
           unsupported_combine_message_type: t("session.forwardCombineUnsupported"),
           forward_disabled: t("session.forwardDisabled"),

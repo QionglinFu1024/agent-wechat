@@ -2,12 +2,13 @@ import { contactSelectionKey, useContactRequests, type ContactCardTarget, type R
 import { ContactDetailDialog } from "./contact-detail-dialog.tsx";
 import { useContactLabels } from "./contact-labels-queries.ts";
 import { OmniSearchHost, nextOmniContactSendEvent, type OmniContactSendEvent } from "./omni-search.tsx";
+import type { OmniScope } from "./omni-search/omni-search-types.ts";
 import "./contact-requests.css";
 import "./contact-details.css";
 import "./contact-labels.css";
 import { ChatsRail, ChatsSidebar } from "./chat-sidebar.tsx";
 import { conversationCategory, conversationUnreadCounts, savedConversationCategories } from "./conversation-filters.ts";
-import { useConversationVisible } from "./conversation-visibility.ts";
+import { useConversationVisible, useSeenConversation } from "./conversation-visibility.ts";
 import { minimizedThreads } from "./minimized-groups.ts";
 import { useMinimizedSidebar } from "./use-minimized-sidebar.ts";
 import { useTypingIndicator } from "./use-typing-indicator.ts";
@@ -560,7 +561,7 @@ function Chats({
   const [focusTroubleshoot, setFocusTroubleshoot] = useState(false);
   const [settingsInitialSection, setSettingsInitialSection] = useState<SettingsSection | undefined>(undefined);
   const [query] = useState("");
-  const [omniScope, setOmniScope] = useState<string | null>(null);
+  const [omniScope, setOmniScope] = useState<OmniScope | null>(null);
   const [requestSelection, setRequestSelection] = useState<RequestSelection | null>(null);
   const [contactSendEvent, setContactSendEvent] = useState<OmniContactSendEvent | undefined>(undefined);
   const requests = useContactRequests(connection, state.account!);
@@ -671,11 +672,14 @@ function Chats({
       setMobileOfficialFeedOpen(false);
     }
   }, [section, view.name]);
+  const activeAccount = state.accounts.find((a) => a.id === state.account);
+  const hubConnected = activeAccount?.authenticated !== false && state.connected && !state.reconnecting && !state.signInRequired;
   const officialAccounts = useOfficialAccounts({
     connection,
     account: state.account,
     active: section === "official-accounts",
     selectedId: selectedOfficialAccountId,
+    connected: hubConnected,
   });
   const momentNotices = useMomentNotices(connection, state.account);
   const momentFeedStatus = useMomentFeedStatus(connection, state.account);
@@ -716,6 +720,10 @@ function Chats({
   }, [settings]);
   const newChat = route.name === "new-chat";
   const synced = route.account === state.account;
+  // Until the chat or account the address names opens, the previous chat is still selected, but the user is leaving it.
+  const addressMatches = synced && (routeThread === null || routeThread === state.selected);
+  const conversationOnScreen = conversationVisible && addressMatches && !settings && !newChat && !accountMenu;
+  useSeenConversation(session, conversationOnScreen);
   // Back, Forward and links change the conversation; clicking one opens it
   // directly. Wait for the account to finish opening so a link does not race
   // the conversation it picks itself.
@@ -734,18 +742,17 @@ function Chats({
   }, [routeThread, synced, state.account, state.selected, state.loading, state.opening]);
   useEffect(() => {
     if (!desktop || !connection.desktopId) return;
-    const focusedThread = conversationVisible && !settings && !newChat && !accountMenu ? state.selected : null;
     void desktopInvoke("notifications_context", {
       focus: {
         connectionId: connection.desktopId,
         accountId: state.account,
-        threadId: focusedThread,
+        threadId: conversationOnScreen ? state.selected : null,
       },
     });
     return () => {
       void desktopInvoke("notifications_context", { focus: null });
     };
-  }, [connection, state.account, state.selected, conversationVisible, settings, newChat, accountMenu]);
+  }, [connection, state.account, state.selected, conversationOnScreen]);
   useEffect(() => {
     if (state.account) connection.cache.saveView(state.account, { section, categories });
   }, [connection, state.account, section, categories]);
@@ -922,7 +929,7 @@ function Chats({
     session,
     accountId: state.account,
     selectedThreadId: state.selected,
-    connected: account?.authenticated !== false && state.connected && !state.reconnecting && !state.signInRequired,
+    connected: hubConnected,
     route,
     here,
     select: (id) => select(id, "push", false),
@@ -1107,6 +1114,7 @@ function Chats({
           here={here}
           selectedId={selectedFavoriteId}
           favorites={favorites}
+          setOmniScope={setOmniScope}
           localHubBanner={localHubBanner}
           localHubStatus={localHubStatus}
           setFocusTroubleshoot={setFocusTroubleshoot}
@@ -1120,6 +1128,7 @@ function Chats({
           here={here}
           selectedId={selectedOfficialAccountId}
           officialAccounts={officialAccounts}
+          setOmniScope={setOmniScope}
           onOpenFeed={() => {
             setMobileOfficialFeedOpen(true);
             if (route.name !== "official-accounts") {
@@ -1304,6 +1313,7 @@ function Chats({
           account={state.account}
           here={here}
           scope={omniScope}
+          connected={hubConnected}
           suspended={requestSelection !== null}
           contactSendEvent={contactSendEvent}
           requests={requests.items}
